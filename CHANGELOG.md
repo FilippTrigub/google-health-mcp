@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Fixed
+
+- When a client connects, the server now tells it which version it is.
+
 ### Packaging
 
 - The repository no longer carries a Dockerfile. No image was ever published from it. Install from PyPI (`pip install google-health-mcp` / `uvx google-health-mcp`).
