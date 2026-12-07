@@ -175,6 +175,32 @@ def check_environment() -> list[Finding]:
             Finding("offline mode", OK, "on (cache only)" if config.OFFLINE_MODE else "off (live)")
         )
 
+    raw_write = (os.environ.get("GOOGLE_HEALTH_MCP_WRITE") or "").strip().lower()
+    if raw_write and raw_write not in recognised:
+        findings.append(
+            Finding(
+                "write mode",
+                WARN,
+                "GOOGLE_HEALTH_MCP_WRITE is set to an unrecognised value and so parses "
+                "as OFF; write tools stay disabled. Accepted values: "
+                f"{', '.join(recognised)}.",
+                "Correct the value, or unset it to keep the server read-only.",
+            )
+        )
+    elif config.WRITE_ENABLED:
+        if config.OFFLINE_MODE:
+            findings.append(
+                Finding(
+                    "write mode",
+                    WARN,
+                    "on, but offline mode is also on so write tools will refuse live requests.",
+                    "Unset GOOGLE_HEALTH_MCP_OFFLINE to allow writes, or unset "
+                    "GOOGLE_HEALTH_MCP_WRITE on a cache-only host.",
+                )
+            )
+        else:
+            findings.append(Finding("write mode", OK, "on (write tools enabled)"))
+
     return findings
 
 
@@ -508,6 +534,45 @@ def check_authorisation() -> list[Finding]:
             if config.OFFLINE_MODE
             else "Run `google-health-mcp auth` and tick every permission.",
             check=MISSING_SCOPES,
+        )
+    ]
+
+
+def check_write_authorisation() -> list[Finding]:
+    """Opt-in write scopes this version uses that the grant does not hold.
+
+    Only runs when `GOOGLE_HEALTH_MCP_WRITE` is enabled and not in offline
+    mode (a cache-only host does not own the token file).
+    """
+    if not config.WRITE_ENABLED or config.OFFLINE_MODE:
+        return []
+
+    missing = config.missing_write_scopes(_token_scope())
+    if missing is None:
+        return [
+            Finding(
+                "write authorisation",
+                OK,
+                "which write permissions the grant holds is not recorded yet; "
+                "run `GOOGLE_HEALTH_MCP_WRITE=1 google-health-mcp auth` or a sync to record them.",
+            )
+        ]
+    if not missing:
+        return [
+            Finding(
+                "write authorisation",
+                OK,
+                "the grant holds every write permission this version uses",
+            )
+        ]
+    return [
+        Finding(
+            "write authorisation",
+            WARN,
+            f"The grant lacks write permission for {', '.join(missing)}, so write tools "
+            "for those data types will refuse.",
+            "Tick the write scopes on your project's Data Access page, then run "
+            "`GOOGLE_HEALTH_MCP_WRITE=1 google-health-mcp auth`.",
         )
     ]
 
@@ -1092,6 +1157,7 @@ def run_checks() -> list[Finding]:
         check_environment,
         check_credentials,
         check_authorisation,
+        check_write_authorisation,
         check_database,
         check_sync_health,
         check_auth_prerequisites,

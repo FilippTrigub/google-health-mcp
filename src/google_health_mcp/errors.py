@@ -63,3 +63,19 @@ class LiveRefreshFailed(GoogleHealthError, RuntimeError):
     Its message carries the data type and the sync's status word, never the
     notes, since these paths handle API responses.
     """
+
+
+class WriteNotGranted(GoogleHealthError):
+    """A write tool was called while writes are disabled or the grant lacks its scope."""
+
+
+class RejectedEntry(GoogleHealthError):
+    """Google rejected a write payload with HTTP 400.
+
+    Carries a fixed message naming only the status and operation, never any
+    submitted field value or text from Google's error response.
+    """
+
+
+class InvalidEntryError(GoogleHealthError, ValueError):
+    """A write tool argument failed validation before any API call."""

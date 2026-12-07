@@ -25,6 +25,13 @@ OFFLINE_MODE = (
     os.environ.get("GOOGLE_HEALTH_MCP_OFFLINE", "").strip().lower() in OFFLINE_TRUTHY_VALUES
 )
 
+# Opt-in write mode: when truthy, `auth` also requests the `.writeonly` scopes
+# in `GOOGLE_SCOPE_WRITERS` and the server registers the write tools. Off by
+# default so existing installs stay strictly read-only.
+WRITE_ENABLED = (
+    os.environ.get("GOOGLE_HEALTH_MCP_WRITE", "").strip().lower() in OFFLINE_TRUTHY_VALUES
+)
+
 # Google Health API. The client file is Google's downloaded Desktop-client
 # JSON, read as-is rather than reshaped, so a user can drop it in unedited.
 GOOGLE_CLIENT_PATH = CONFIG_DIR / "google_client.json"
@@ -35,7 +42,8 @@ GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 
 # Each read-only scope requested, and what is read under it: data types by
 # their API path, and the calls outside the data-point collection by function
-# name. Never a writeonly scope.
+# name. Never a writeonly scope here - opt-in write scopes live in
+# `GOOGLE_SCOPE_WRITERS` below and are requested only when `WRITE_ENABLED`.
 #
 # A grant does not gain scopes on refresh, so a scope left out costs every
 # user a second consent. A scope with no reader is a permission granted for
@@ -81,11 +89,31 @@ GOOGLE_SCOPE_READERS: dict[str, tuple[str, ...]] = {
     "location": ("export_exercise_tcx",),
 }
 GOOGLE_SCOPE_PREFIX = "https://www.googleapis.com/auth/googlehealth."
-GOOGLE_SCOPES = " ".join(f"{GOOGLE_SCOPE_PREFIX}{name}.readonly" for name in GOOGLE_SCOPE_READERS)
+
+# Opt-in write scopes, requested only when GOOGLE_HEALTH_MCP_WRITE is truthy.
+# Kept separate from `GOOGLE_SCOPE_READERS` so a missing write scope never
+# causes read syncs to skip nutrition or activity types under the same short
+# name.
+GOOGLE_SCOPE_WRITERS: dict[str, tuple[str, ...]] = {
+    "nutrition": ("nutrition-log",),
+    "activity_and_fitness": ("exercise",),
+}
+
+
+def requested_scopes(write_enabled: bool | None = None) -> str:
+    """Space-separated OAuth scopes requested during `auth`."""
+    enabled = WRITE_ENABLED if write_enabled is None else write_enabled
+    scopes = [f"{GOOGLE_SCOPE_PREFIX}{name}.readonly" for name in GOOGLE_SCOPE_READERS]
+    if enabled:
+        scopes.extend(f"{GOOGLE_SCOPE_PREFIX}{name}.writeonly" for name in GOOGLE_SCOPE_WRITERS)
+    return " ".join(scopes)
+
+
+GOOGLE_SCOPES = requested_scopes()
 
 
 def missing_scopes(granted) -> list[str] | None:
-    """The requested scopes a grant lacks, by short name, or None if unknown.
+    """The requested read scopes a grant lacks, by short name, or None if unknown.
 
     `granted` is the space-separated string Google reports; anything else,
     a blank string included, means nothing was recorded, which is not the same
@@ -95,6 +123,26 @@ def missing_scopes(granted) -> list[str] | None:
         return None
     held = set(granted.split())
     return [n for n in GOOGLE_SCOPE_READERS if f"{GOOGLE_SCOPE_PREFIX}{n}.readonly" not in held]
+
+
+def missing_write_scopes(granted) -> list[str] | None:
+    """The opt-in write scopes a grant lacks, by short name, or None if unknown.
+
+    Kept separate from `missing_scopes` so a missing `.writeonly` permission
+    never makes read syncs skip data types that share the same short name.
+    """
+    if not isinstance(granted, str) or not granted.strip():
+        return None
+    held = set(granted.split())
+    return [n for n in GOOGLE_SCOPE_WRITERS if f"{GOOGLE_SCOPE_PREFIX}{n}.writeonly" not in held]
+
+
+def write_scope_for(data_type: str) -> str:
+    """Return the short write-scope name authorising writes to `data_type`."""
+    for scope, types in GOOGLE_SCOPE_WRITERS.items():
+        if data_type in types:
+            return scope
+    raise ValueError(f"{data_type} is not a writable data type")
 
 
 def is_number(value) -> bool:

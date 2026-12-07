@@ -282,6 +282,7 @@ The console also offers `reproductive_health.readonly`, `logged_symptoms.readonl
 | `GOOGLE_HEALTH_MCP_CONFIG_DIR` | `~/.config/google-health-mcp/` | Directory holding the OAuth client and tokens |
 | `GOOGLE_HEALTH_MCP_DB_PATH` | `~/.local/share/google-health-mcp/google_health.db` | SQLite cache |
 | `GOOGLE_HEALTH_MCP_OFFLINE` | unset | If truthy (`1`, `true`, `yes`, `on`), run as a cache-only reader |
+| `GOOGLE_HEALTH_MCP_WRITE` | unset | If truthy (`1`, `true`, `yes`, `on`), request write scopes and register the write tools |
 
 ### Offline / cache-only mode
 
@@ -295,6 +296,36 @@ Typical uses:
 
 - **Several machines, one cache** - one host runs `google-health-mcp sync` from cron or systemd against a shared database; the others set `GOOGLE_HEALTH_MCP_OFFLINE=1`, point `GOOGLE_HEALTH_MCP_DB_PATH` at the same file, and only read.
 - **CI and privacy** - run queries with no network access and no credentials.
+
+### Writing (opt-in)
+
+By default the server is strictly read-only: it requests only `.readonly` scopes and registers no write tools. Set `GOOGLE_HEALTH_MCP_WRITE=1` to opt into logging food entries and workouts:
+
+1. **Add the write scopes in Google Cloud Console.** On your project's **Data Access** page, tick:
+
+   | Scope | Data written |
+   |-------|--------------|
+   | `nutrition.writeonly` | Food entries (`nutrition-log`) |
+   | `activity_and_fitness.writeonly` | Workouts (`exercise`) |
+
+2. **Re-authorise with writing enabled:**
+
+   ```bash
+   GOOGLE_HEALTH_MCP_WRITE=1 google-health-mcp auth
+   ```
+
+3. **Pass `GOOGLE_HEALTH_MCP_WRITE=1` in your MCP client's environment** for this server. Run `GOOGLE_HEALTH_MCP_WRITE=1 google-health-mcp doctor` to verify both write scopes are granted.
+
+When enabled, three tools are registered:
+
+- **`health_log_food`** - logs an anonymous food entry (`name`, `kcal`, optional `protein_g`, `carbs_g`, `fat_g`, `meal_type`, `time`). Anonymous food entries cannot be edited in Google Health; delete and re-log if a value is wrong.
+- **`health_log_workout`** - logs a workout session (`exercise_type`, `start`, `duration_minutes`, optional `kcal`, `distance_km`, `notes`).
+- **`health_delete_logged_entry`** - deletes a `nutrition-log` or `exercise` entry created by this app, using the short `entry_id` returned on create. Google's `.writeonly` scopes only permit deleting entries this OAuth client created, not ones logged in the Fitbit app.
+
+Notes:
+
+- Writes are never retried automatically on 5xx errors because Google Health create requests have no client idempotency key. If a write fails with a server or network error, check with `live=True` before retrying to avoid duplicates.
+- Write tools do not modify the local SQLite cache. New or deleted entries appear on the next sync, or immediately via `live=True`.
 
 ## Rate limits
 

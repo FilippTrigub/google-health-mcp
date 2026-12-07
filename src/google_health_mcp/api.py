@@ -26,7 +26,7 @@ from urllib.parse import quote, urlencode
 
 from . import config
 from .auth import RefreshNetworkError, TokenRefused, refresh_google_token
-from .errors import GoogleHealthError
+from .errors import GoogleHealthError, RejectedEntry
 
 logger = logging.getLogger(__name__)
 
@@ -291,13 +291,13 @@ def _classify_google_api_error(error: urllib.error.HTTPError):
     )
 
 
-def _operation(path: str) -> str:
+def _operation(path: str, default_method: str = "list") -> str:
     """What a request was for, fit for a message: a data type and method, never a
     resource name, since those carry the account's user id."""
     parts = path.split("/")
     if "dataTypes" in parts and parts.index("dataTypes") + 1 < len(parts):
         data_type = parts[parts.index("dataTypes") + 1]
-        method = parts[-1].rsplit(":", 1)[1] if ":" in parts[-1] else "list"
+        method = parts[-1].rsplit(":", 1)[1] if ":" in parts[-1] else default_method
         return f"{data_type} {method}"
     return parts[-1]
 
@@ -313,17 +313,20 @@ def _is_account_not_linked(error: urllib.error.HTTPError) -> bool:
     )
 
 
-def google_get(path: str, params: dict, body: dict | None = None) -> dict:
-    """One authenticated request against the Google Health API.
+def _google_request(
+    path: str,
+    params: dict,
+    body: dict | None = None,
+    *,
+    retry_server_errors: bool = True,
+    is_write: bool = False,
+) -> dict:
+    """Send one authenticated request against the Google Health API.
 
-    A body makes it the POST the rollup methods require; without one it is a
-    GET with the params in the query string. A request answered with 500, 502
-    or 503 is sent again after each of `SERVER_ERROR_WAITS` before the error
-    is reported.
-
-    The token layer's two failure types are mapped to two different errors, the
-    body is read and parsed in separate steps so an unreadable one is reported
-    rather than escaping, and no response content reaches any message.
+    Reads retry on 500, 502 and 503 after each of `SERVER_ERROR_WAITS`. Writes
+    pass `retry_server_errors=False` and `is_write=True`: create has no client
+    idempotency key, so repeating a failed write risks duplicate entries, and a
+    400 becomes `RejectedEntry` without quoting the response body.
     """
     if config.OFFLINE_MODE:
         raise HealthOfflineError(
@@ -348,8 +351,10 @@ def google_get(path: str, params: dict, body: dict | None = None) -> dict:
         payload = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=payload, headers=headers)
+    op = _operation(path, "create" if is_write else "list")
+    waits = (*SERVER_ERROR_WAITS, None) if retry_server_errors else (None,)
     # The trailing None is the last attempt, whose server error is reported.
-    for wait in (*SERVER_ERROR_WAITS, None):
+    for wait in waits:
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 raw = resp.read()
@@ -366,23 +371,138 @@ def google_get(path: str, params: dict, body: dict | None = None) -> dict:
             if e.code in (401, 403):
                 raise _classify_google_api_error(e) from e
             if e.code == 504:
-                raise GoogleGatewayTimeout("Google timed out serving the request.") from e
+                msg = "Google timed out serving the request."
+                if is_write:
+                    msg += (
+                        " The entry may or may not have been recorded; "
+                        "check with live=True before trying again."
+                    )
+                raise GoogleGatewayTimeout(msg) from e
             if e.code == 400 and _is_account_not_linked(e):
                 raise AccountNotLinked(ACCOUNT_NOT_LINKED_MESSAGE) from e
-            raise HealthAPIError(f"API error {e.code} for {_operation(path)}") from e
+            if e.code == 400 and is_write:
+                raise RejectedEntry(
+                    f"API error 400 for {op}: Google rejected the entry; check the fields."
+                ) from e
+            msg = f"API error {e.code} for {op}"
+            if is_write and e.code in (500, 502, 503):
+                msg += (
+                    ". The entry may or may not have been recorded; "
+                    "check with live=True before trying again."
+                )
+            raise HealthAPIError(msg) from e
         except (OSError, http.client.HTTPException) as e:
             # A timeout, a refused or reset connection, a failed lookup, or a
             # response cut off mid-read: no answer, so the next request is
             # likely to fare the same.
-            raise HealthNetworkError("Network error. Check your connection.") from e
+            msg = "Network error. Check your connection."
+            if is_write:
+                msg += (
+                    " The entry may or may not have been recorded; "
+                    "check with live=True before trying again."
+                )
+            raise HealthNetworkError(msg) from e
 
     try:
-        body = json.loads(raw)
+        parsed = json.loads(raw)
     except (ValueError, RecursionError) as e:
         raise HealthAPIError("Google returned an unreadable response.") from e
-    if not isinstance(body, dict):
+    if not isinstance(parsed, dict):
         raise HealthAPIError("Google returned an unexpected response shape.")
-    return body
+    return parsed
+
+
+def google_get(
+    path: str,
+    params: dict,
+    body: dict | None = None,
+    *,
+    retry_server_errors: bool = True,
+) -> dict:
+    """One authenticated read request against the Google Health API.
+
+    A body makes it the POST the rollup methods require; without one it is a
+    GET with the params in the query string. A request answered with 500, 502
+    or 503 is sent again after each of `SERVER_ERROR_WAITS` before the error
+    is reported unless `retry_server_errors` is False.
+
+    The token layer's two failure types are mapped to two different errors, the
+    body is read and parsed in separate steps so an unreadable one is reported
+    rather than escaping, and no response content reaches any message.
+    """
+    return _google_request(
+        path,
+        params,
+        body,
+        retry_server_errors=retry_server_errors,
+        is_write=False,
+    )
+
+
+#: Safe short ID for a single data point (no slashes, traversal, or query chars).
+_DATA_POINT_ID = re.compile(r"[A-Za-z0-9_-]+")
+_DATA_POINT_NAME = re.compile(
+    r"users/[^/]+/dataTypes/(?P<data_type>[a-z-]+)/dataPoints/(?P<id>[A-Za-z0-9_-]+)"
+)
+
+
+def google_write(path: str, body: dict) -> dict:
+    """One authenticated write POST against the Google Health API.
+
+    Never retries on 5xx: Google Health create endpoints have no client-supplied
+    idempotency key, so retrying would create duplicate entries. Unwraps the
+    Google `Operation` envelope and rejects failed or incomplete operations
+    without quoting any response content.
+    """
+    op = _operation(path, "create")
+    envelope = _google_request(path, {}, body, retry_server_errors=False, is_write=True)
+    if "error" in envelope:
+        raise HealthAPIError(f"Operation failed for {op}")
+    if envelope.get("done") is False:
+        raise HealthAPIError(
+            f"Operation did not complete immediately for {op}. "
+            "Check with live=True before trying again."
+        )
+    response = envelope.get("response")
+    if response is None:
+        return {}
+    if not isinstance(response, dict):
+        raise HealthAPIError("Google returned an unexpected response shape.")
+    return response
+
+
+def create_google_data_point(data_type: str, body: dict) -> str:
+    """Create one data point of a writable type and return its short entry ID.
+
+    Strips the `users/{user}/...` prefix so the account's user ID never leaves
+    the client layer.
+    """
+    writable = {t for types in config.GOOGLE_SCOPE_WRITERS.values() for t in types}
+    if data_type not in writable:
+        raise ValueError(f"{data_type} is not a data type this package writes")
+    response = google_write(f"users/me/dataTypes/{data_type}/dataPoints", body)
+    name = response.get("name")
+    if not isinstance(name, str):
+        raise HealthAPIError(f"Google returned no entry identifier for {data_type} create.")
+    match = _DATA_POINT_NAME.fullmatch(name)
+    if not match or match.group("data_type") != data_type:
+        raise HealthAPIError(
+            f"Google returned an unexpected entry identifier for {data_type} create."
+        )
+    return match.group("id")
+
+
+def delete_google_data_point(data_type: str, entry_id: str) -> None:
+    """Delete one data point this app created, addressed by its short ID."""
+    writable = {t for types in config.GOOGLE_SCOPE_WRITERS.values() for t in types}
+    if data_type not in writable:
+        raise ValueError(f"{data_type} is not a data type this package writes")
+    if not isinstance(entry_id, str) or not _DATA_POINT_ID.fullmatch(entry_id):
+        raise ValueError("entry_id must be a single data point identifier")
+    google_write(
+        f"users/me/dataTypes/{data_type}/dataPoints:batchDelete",
+        {"names": [f"users/me/dataTypes/{data_type}/dataPoints/{entry_id}"]},
+    )
 
 
 class GoogleGatewayTimeout(HealthAPIError):

@@ -271,3 +271,98 @@ class TestOfflineMode:
                 importlib.reload(google_health_mcp.config)
                 assert google_health_mcp.config.OFFLINE_MODE is False, val
         importlib.reload(google_health_mcp.config)
+
+
+class TestWriteMode:
+    """Test GOOGLE_HEALTH_MCP_WRITE parsing and opt-in write scopes."""
+
+    def test_write_default_false_and_scopes_readonly(self):
+        import importlib
+
+        import google_health_mcp.config
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GOOGLE_HEALTH_MCP_WRITE", None)
+            importlib.reload(google_health_mcp.config)
+            assert google_health_mcp.config.WRITE_ENABLED is False
+            scopes = google_health_mcp.config.GOOGLE_SCOPES.split()
+            assert all(s.endswith(".readonly") for s in scopes)
+        importlib.reload(google_health_mcp.config)
+
+    def test_write_truthy_values_add_exact_writeonly_scopes(self):
+        import importlib
+
+        import google_health_mcp.config
+
+        expected_write = {
+            f"{config.GOOGLE_SCOPE_PREFIX}{name}.writeonly" for name in config.GOOGLE_SCOPE_WRITERS
+        }
+        for val in ("1", "true", "True", "YES", "on"):
+            with patch.dict(os.environ, {"GOOGLE_HEALTH_MCP_WRITE": val}):
+                importlib.reload(google_health_mcp.config)
+                assert google_health_mcp.config.WRITE_ENABLED is True, val
+                scopes = set(google_health_mcp.config.GOOGLE_SCOPES.split())
+                write_scopes = {s for s in scopes if s.endswith(".writeonly")}
+                assert write_scopes == expected_write
+        importlib.reload(google_health_mcp.config)
+
+    def test_write_falsy_values(self):
+        import importlib
+
+        import google_health_mcp.config
+
+        for val in ("0", "false", "no", "off", "", "  "):
+            with patch.dict(os.environ, {"GOOGLE_HEALTH_MCP_WRITE": val}):
+                importlib.reload(google_health_mcp.config)
+                assert google_health_mcp.config.WRITE_ENABLED is False, val
+        importlib.reload(google_health_mcp.config)
+
+    def test_no_write_scope_is_asked_for_that_nothing_writes(self):
+        """Every opt-in write scope must correspond to an actual write call."""
+        claimed = [t for types in config.GOOGLE_SCOPE_WRITERS.values() for t in types]
+        assert len(claimed) == len(set(claimed)), "a writable type is claimed by two scopes"
+        unknown = [t for t in claimed if t not in api.GOOGLE_TYPES]
+        assert not unknown, f"named writable types that do not exist: {unknown}"
+
+        written = set()
+        for source in sorted(Path(google_sync.__file__).parent.glob("*.py")):
+            for node in ast.walk(ast.parse(source.read_text())):
+                if not isinstance(node, ast.Call) or not node.args:
+                    continue
+                called = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+                if called == "create_google_data_point" and isinstance(node.args[0], ast.Constant):
+                    written.add(node.args[0].value)
+        assert written == set(claimed), (
+            "the types this package writes and GOOGLE_SCOPE_WRITERS have parted"
+        )
+
+
+class TestMissingWriteScopes:
+    """Write scopes are tracked separately so missing writes never break read sync."""
+
+    def _read_only_grant(self):
+        return " ".join(
+            f"{config.GOOGLE_SCOPE_PREFIX}{n}.readonly" for n in config.GOOGLE_SCOPE_READERS
+        )
+
+    def _write_grant(self, *names):
+        return " ".join(f"{config.GOOGLE_SCOPE_PREFIX}{n}.writeonly" for n in names)
+
+    def test_full_write_grant_lacks_nothing(self):
+        granted = self._read_only_grant() + " " + self._write_grant(*config.GOOGLE_SCOPE_WRITERS)
+        assert config.missing_write_scopes(granted) == []
+
+    def test_readonly_scopes_do_not_satisfy_write_scopes(self):
+        assert config.missing_write_scopes(self._read_only_grant()) == list(
+            config.GOOGLE_SCOPE_WRITERS
+        )
+
+    def test_missing_write_scopes_never_marks_read_scopes_missing(self):
+        """A grant with all read scopes and no write scopes keeps read sync working."""
+        assert config.missing_scopes(self._read_only_grant()) == []
+
+    @pytest.mark.parametrize(
+        "granted", [None, 7, ["x"], "", "   "], ids=["none", "int", "list", "empty", "blank"]
+    )
+    def test_nothing_recorded_is_unknown(self, granted):
+        assert config.missing_write_scopes(granted) is None

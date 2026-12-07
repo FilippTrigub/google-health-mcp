@@ -9,6 +9,7 @@ someone went looking. See docs/agents/seams.md.
 import ast
 import importlib
 import json
+import os
 import pkgutil
 import re
 import sqlite3
@@ -261,18 +262,34 @@ def test_every_tool_written_here_reaches_the_wire():
     in a fresh interpreter, because this one has already imported every tool
     module by hand: in-process, the registry holds tools nothing asked the
     server for, which is the exact condition being checked.
+
+    Opt-in write tools (`tools/log_tools.py`) are absent by default and must
+    reach the wire when `GOOGLE_HEALTH_MCP_WRITE=1` is set; both modes are
+    probed so neither drift goes unnoticed.
     """
+    from google_health_mcp.tools import log_tools
+
     probe = (
         "import asyncio, json, google_health_mcp.cli;"
         "from google_health_mcp.mcp_instance import mcp;"
         "print(json.dumps([t.name for t in asyncio.run(mcp.list_tools())]))"
     )
-    result = subprocess.run(
-        [sys.executable, "-c", probe], capture_output=True, text=True, timeout=60
-    )
-    assert result.returncode == 0, f"the server would not start: {result.stderr[-500:]}"
-    registered = set(json.loads(result.stdout))
-    assert registered, "the server registry is empty - it has stopped being populated this way"
+
+    def _run_probe(write_enabled: bool) -> set[str]:
+        env = {k: v for k, v in os.environ.items() if k != "GOOGLE_HEALTH_MCP_WRITE"}
+        if write_enabled:
+            env["GOOGLE_HEALTH_MCP_WRITE"] = "1"
+        result = subprocess.run(
+            [sys.executable, "-c", probe],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+        )
+        assert result.returncode == 0, f"the server would not start: {result.stderr[-500:]}"
+        registered = set(json.loads(result.stdout))
+        assert registered, "the server registry is empty - it has stopped being populated this way"
+        return registered
 
     defined = set()
     for source in sorted((Path(google_health_mcp.__file__).parent / "tools").glob("*.py")):
@@ -288,8 +305,20 @@ def test_every_tool_written_here_reaches_the_wire():
             defined.add(_registered_name(node))
     assert defined, "no tool found - the naming convention has changed"
 
-    missing = sorted(defined - registered)
-    assert not missing, f"defined but never registered: {missing}"
+    write_tools = {fn.__name__ for fn in log_tools._WRITE_TOOLS}
+    assert write_tools and write_tools <= defined
+
+    registered_default = _run_probe(write_enabled=False)
+    assert not (registered_default & write_tools), (
+        f"opt-in write tools registered while GOOGLE_HEALTH_MCP_WRITE is off: "
+        f"{sorted(registered_default & write_tools)}"
+    )
+    missing_default = sorted((defined - write_tools) - registered_default)
+    assert not missing_default, f"defined but never registered by default: {missing_default}"
+
+    registered_write = _run_probe(write_enabled=True)
+    missing_write = sorted(defined - registered_write)
+    assert not missing_write, f"defined but never registered with write enabled: {missing_write}"
 
 
 def test_the_declared_version_and_the_lockfile_agree():

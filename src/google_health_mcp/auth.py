@@ -174,7 +174,7 @@ def _google_auth_url(challenge: str, client_id: str) -> str:
                 "client_id": client_id,
                 "response_type": "code",
                 "redirect_uri": config.GOOGLE_REDIRECT_URI,
-                "scope": config.GOOGLE_SCOPES,
+                "scope": config.requested_scopes(),
                 "code_challenge": challenge,
                 "code_challenge_method": "S256",
                 "access_type": "offline",

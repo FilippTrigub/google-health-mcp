@@ -79,11 +79,13 @@ def _isolate_from_ambient_env(monkeypatch):
     """
     for var in (
         "GOOGLE_HEALTH_MCP_OFFLINE",
+        "GOOGLE_HEALTH_MCP_WRITE",
         "GOOGLE_HEALTH_MCP_CONFIG_DIR",
         "GOOGLE_HEALTH_MCP_DB_PATH",
     ):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(config, "OFFLINE_MODE", False)
+    monkeypatch.setattr(config, "WRITE_ENABLED", False)
 
 
 @pytest.fixture
