@@ -1,8 +1,9 @@
-"""Food and water log query tool."""
+"""Food and water log query tools, plus Google Health food catalog search."""
 
 import anyio
 
-from .. import db
+from .. import api, db
+from ..errors import InvalidEntryError
 from ..helpers import empty_answer, format_response, parse_date, require_auth
 from ..mcp_instance import mcp
 from .sync_tools import refresh_before_query
@@ -111,3 +112,48 @@ async def health_get_food_log(
         body.update(logged)
         body["entry_count"] = logged_count
     return format_response(body)
+
+
+@mcp.tool(structured_output=False)
+@require_auth
+async def health_search_foods(query: str) -> str:
+    """Search Google Health's food catalog by name.
+
+    Queries the live Google Health `food` data type (under `nutrition.readonly`)
+    and returns matching public catalog entries and private custom foods with
+    their `food_id`, nutritional values for the default serving, and valid
+    serving units (`unit_id`, unit label, and multiplier relative to the
+    default serving). Pass a returned `food_id` and `unit_id` with the consumed
+    `amount` to `health_log_food`.
+
+    This is always a live API call (the food catalog is not cached locally) and
+    Google returns up to 10 matches across locales; use specific product or
+    brand terms if results are broad.
+
+    Args:
+        query: Food name or brand to search for (e.g. "chicken breast",
+            "Isey Skyr", "oats").
+
+    Returns query, foods (list of matching catalog items with food_id, name,
+    optional brand/language, default_serving, energy_kcal, macros, and
+    servings), and count.
+    """
+    if not isinstance(query, str):
+        raise InvalidEntryError("query must be a non-empty string.")
+    cleaned = query.strip()
+    if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise InvalidEntryError("query must be a non-empty single-line string.")
+
+    foods = await anyio.to_thread.run_sync(lambda: api.search_google_foods(cleaned))
+    if not foods:
+        return format_response(
+            {
+                "query": cleaned,
+                "foods": [],
+                "count": 0,
+                "message": (
+                    "No catalog foods matched this query. Try a shorter or different food name."
+                ),
+            }
+        )
+    return format_response({"query": cleaned, "foods": foods, "count": len(foods)})

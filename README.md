@@ -44,6 +44,7 @@ Designed for [Claude Code](https://docs.anthropic.com/en/docs/claude-code) and o
 | `health_get_core_temperature` | Body temperature readings you logged by hand |
 | `health_get_cardio_fitness` | VO2 max, where the device reports it |
 | `health_get_food_log` | Food calories and water, where logged, and each food and drink on request |
+| `health_search_foods` | Search Google Health's food catalog by name for food IDs, macros and serving units |
 | `health_get_ecg` | Electrocardiograms: classification, average rate, duration, waveform on request |
 | `health_get_irregular_rhythm` | Irregular-rhythm notifications and the windows that triggered them |
 | `health_get_devices` | Paired devices, battery level, last sync |
@@ -318,7 +319,7 @@ By default the server is strictly read-only: it requests only `.readonly` scopes
 
 When enabled, three tools are registered:
 
-- **`health_log_food`** - logs an anonymous food entry (`name`, `kcal`, optional `protein_g`, `carbs_g`, `fat_g`, `meal_type`, `time`). Anonymous food entries cannot be edited in Google Health; delete and re-log if a value is wrong.
+- **`health_log_food`** - logs a catalog food entry (`food_id`, `amount`, `unit_id`, optional `meal_type`, `time`). Search with `health_search_foods` first to get a valid `food_id` and serving `unit_id` (such as grams); Google computes calories, macros and micronutrients from the catalog item. Anonymous/guessed food entries are not accepted.
 - **`health_log_workout`** - logs a workout session (`exercise_type`, `start`, `duration_minutes`, optional `kcal`, `distance_km`, `notes`).
 - **`health_delete_logged_entry`** - deletes a `nutrition-log` or `exercise` entry created by this app, using the short `entry_id` returned on create. Google's `.writeonly` scopes only permit deleting entries this OAuth client created, not ones logged in the Fitbit app.
 

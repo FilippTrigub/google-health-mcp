@@ -330,7 +330,10 @@ class TestWriteMode:
                 if not isinstance(node, ast.Call) or not node.args:
                     continue
                 called = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
-                if called == "create_google_data_point" and isinstance(node.args[0], ast.Constant):
+                if called in {
+                    "create_google_data_point",
+                    "create_google_data_point_response",
+                } and isinstance(node.args[0], ast.Constant):
                     written.add(node.args[0].value)
         assert written == set(claimed), (
             "the types this package writes and GOOGLE_SCOPE_WRITERS have parted"

@@ -9,8 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `health_search_foods` searches Google Health's food catalog (`food` data type, under existing `nutrition.readonly` scope) and returns matching `food_id`s, macros, and valid serving `unit_id`s.
 - Opt-in write support behind `GOOGLE_HEALTH_MCP_WRITE=1` (off by default; read-only installs are unchanged):
-  - `health_log_food` logs an anonymous food entry (`nutrition-log`) with calories, optional macros, meal type and local time.
+  - `health_log_food` logs an identified catalog food entry (`nutrition-log`) by `food_id`, consumed `amount`, and serving `unit_id` (plus optional meal type and local time), verifying the item and unit against Google's catalog before writing so Google computes calories and nutrients automatically.
   - `health_log_workout` logs a workout session (`exercise`) with exercise type, local start time, duration, and optional calories, distance and notes.
   - `health_delete_logged_entry` deletes a food entry or workout created by this app by its short `entry_id`.
   - Requests `nutrition.writeonly` and `activity_and_fitness.writeonly` during `auth` only when enabled, and `doctor` checks for missing write scopes and `GOOGLE_HEALTH_MCP_WRITE` typos.

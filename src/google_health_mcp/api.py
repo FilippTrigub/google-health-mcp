@@ -110,6 +110,10 @@ SERVER_ERROR_WAITS = (1, 2, 4)
 class HealthAPIError(GoogleHealthError):
     """General API error."""
 
+    def __init__(self, message: str, status_code: int | None = None):
+        self.status_code = status_code
+        super().__init__(message)
+
 
 class HealthNetworkError(HealthAPIError):
     """No answer, or a token refresh answered 200 with no token.
@@ -320,6 +324,7 @@ def _google_request(
     *,
     retry_server_errors: bool = True,
     is_write: bool = False,
+    default_method: str | None = None,
 ) -> dict:
     """Send one authenticated request against the Google Health API.
 
@@ -351,7 +356,7 @@ def _google_request(
         payload = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=payload, headers=headers)
-    op = _operation(path, "create" if is_write else "list")
+    op = _operation(path, default_method or ("create" if is_write else "list"))
     waits = (*SERVER_ERROR_WAITS, None) if retry_server_errors else (None,)
     # The trailing None is the last attempt, whose server error is reported.
     for wait in waits:
@@ -390,7 +395,7 @@ def _google_request(
                     ". The entry may or may not have been recorded; "
                     "check with live=True before trying again."
                 )
-            raise HealthAPIError(msg) from e
+            raise HealthAPIError(msg, status_code=e.code) from e
         except (OSError, http.client.HTTPException) as e:
             # A timeout, a refused or reset connection, a failed lookup, or a
             # response cut off mid-read: no answer, so the next request is
@@ -471,11 +476,164 @@ def google_write(path: str, body: dict) -> dict:
     return response
 
 
-def create_google_data_point(data_type: str, body: dict) -> str:
-    """Create one data point of a writable type and return its short entry ID.
+def _strip_data_point_id(name, expected_type: str) -> str | None:
+    """Extract the short data point ID from a resource name, stripping any user ID."""
+    if not isinstance(name, str):
+        return None
+    match = _DATA_POINT_NAME.fullmatch(name)
+    if not match or match.group("data_type") != expected_type:
+        return None
+    return match.group("id")
 
-    Strips the `users/{user}/...` prefix so the account's user ID never leaves
-    the client layer.
+
+def _clean_number(value) -> int | float | None:
+    """Round protobuf float32 noise while keeping milligram precision."""
+    if not config.is_number(value):
+        return None
+    rounded = round(float(value), 4)
+    return int(rounded) if rounded.is_integer() else rounded
+
+
+def _extract_nutrient_grams(nutrients, target: str) -> int | float | None:
+    """Return one named nutrient's weight in grams from a Google nutrients list."""
+    if not isinstance(nutrients, list):
+        return None
+    for item in nutrients:
+        if not isinstance(item, dict) or item.get("nutrient") != target:
+            continue
+        qty = item.get("quantity")
+        if isinstance(qty, dict):
+            return _clean_number(qty.get("grams"))
+    return None
+
+
+def _normalize_food_serving(serving) -> dict | None:
+    """Normalize a Google `Food.FoodServing` without exposing any `users/...` path."""
+    if not isinstance(serving, dict):
+        return None
+    unit_id = _strip_data_point_id(serving.get("foodMeasurementUnit"), "food-measurement-unit")
+    if not unit_id:
+        return None
+    out: dict = {"unit_id": unit_id}
+    unit_name = serving.get("foodMeasurementUnitDisplayName")
+    if isinstance(unit_name, str) and unit_name.strip():
+        out["unit"] = unit_name.strip()
+    amount = _clean_number(serving.get("amount"))
+    if amount is not None:
+        out["amount"] = amount
+    multiplier = _clean_number(serving.get("multiplier"))
+    if multiplier is not None:
+        out["multiplier"] = multiplier
+    return out
+
+
+def _normalize_food_point(point) -> dict | None:
+    """Normalize a Google `food` DataPoint for tool output and unit validation."""
+    if not isinstance(point, dict):
+        return None
+    food_id = _strip_data_point_id(point.get("name"), "food")
+    food = point.get("food")
+    if not food_id or not isinstance(food, dict):
+        return None
+
+    out: dict = {
+        "food_id": food_id,
+        "name": food.get("displayName"),
+        "access_level": (
+            "private" if food.get("accessLevel") == "FOOD_ACCESS_LEVEL_PRIVATE" else "public"
+        ),
+    }
+    brand = food.get("brand")
+    if isinstance(brand, str) and brand.strip():
+        out["brand"] = brand.strip()
+    lang = food.get("languageCode")
+    if isinstance(lang, str) and lang.strip():
+        out["language"] = lang.strip()
+
+    energy = food.get("energyAvg")
+    if isinstance(energy, dict):
+        kcal = _clean_number(energy.get("kcal"))
+        if kcal is not None:
+            out["energy_kcal"] = kcal
+    protein = _extract_nutrient_grams(food.get("nutrients"), "PROTEIN")
+    if protein is not None:
+        out["protein_g"] = protein
+    carbs = food.get("totalCarbohydrate")
+    if isinstance(carbs, dict):
+        carbs_g = _clean_number(carbs.get("grams"))
+        if carbs_g is not None:
+            out["carbs_g"] = carbs_g
+    fat = food.get("totalFat")
+    if isinstance(fat, dict):
+        fat_g = _clean_number(fat.get("grams"))
+        if fat_g is not None:
+            out["fat_g"] = fat_g
+
+    default_serving = _normalize_food_serving(food.get("defaultServing"))
+    if default_serving is not None:
+        out["default_serving"] = default_serving
+
+    servings: list[dict] = []
+    seen_units: set[str] = set()
+    raw_servings = food.get("servings")
+    if isinstance(raw_servings, list):
+        for raw in raw_servings:
+            norm = _normalize_food_serving(raw)
+            if norm is None or norm["unit_id"] in seen_units:
+                continue
+            seen_units.add(norm["unit_id"])
+            servings.append(norm)
+    if default_serving is not None and default_serving["unit_id"] not in seen_units:
+        servings.insert(0, default_serving)
+    out["servings"] = servings
+    return out
+
+
+def search_google_foods(query: str, page_size: int = 10) -> list[dict]:
+    """Search Google Health's food catalog by display name.
+
+    Uses the `food` data type's AIP-160 `food.display_name = "..."` filter
+    under `nutrition.readonly`, returning normalized items with short `food_id`
+    and `unit_id` values and never exposing account user IDs.
+    """
+    escaped = query.replace("\\", "\\\\").replace('"', '\\"')
+    body = google_get(
+        "users/me/dataTypes/food/dataPoints",
+        {"filter": f'food.display_name = "{escaped}"', "pageSize": page_size},
+    )
+    points = body.get("dataPoints")
+    if points is not None and not isinstance(points, list):
+        raise HealthAPIError("Google returned an unexpected response shape.")
+    return [item for p in (points or []) if (item := _normalize_food_point(p)) is not None]
+
+
+def get_google_food(food_id: str) -> dict | None:
+    """Fetch one Google Health food catalog item by its short ID, or None on 404."""
+    if not isinstance(food_id, str) or not _DATA_POINT_ID.fullmatch(food_id):
+        raise ValueError("food_id must be a single data point identifier")
+    try:
+        point = _google_request(
+            f"users/me/dataTypes/food/dataPoints/{food_id}",
+            {},
+            retry_server_errors=True,
+            is_write=False,
+            default_method="get",
+        )
+    except HealthAPIError as e:
+        if e.status_code == 404:
+            return None
+        raise
+    item = _normalize_food_point(point)
+    if item is None:
+        raise HealthAPIError("Google returned an unexpected food catalog response shape.")
+    return item
+
+
+def create_google_data_point_response(data_type: str, body: dict) -> tuple[str, dict]:
+    """Create one data point of a writable type and return `(entry_id, response)`.
+
+    Validates the response's `name` and strips the `users/{user}/...` prefix
+    so the account's user ID never leaves the client layer.
     """
     writable = {t for types in config.GOOGLE_SCOPE_WRITERS.values() for t in types}
     if data_type not in writable:
@@ -484,12 +642,22 @@ def create_google_data_point(data_type: str, body: dict) -> str:
     name = response.get("name")
     if not isinstance(name, str):
         raise HealthAPIError(f"Google returned no entry identifier for {data_type} create.")
-    match = _DATA_POINT_NAME.fullmatch(name)
-    if not match or match.group("data_type") != data_type:
+    entry_id = _strip_data_point_id(name, data_type)
+    if not entry_id:
         raise HealthAPIError(
             f"Google returned an unexpected entry identifier for {data_type} create."
         )
-    return match.group("id")
+    return entry_id, response
+
+
+def create_google_data_point(data_type: str, body: dict) -> str:
+    """Create one data point of a writable type and return its short entry ID.
+
+    Strips the `users/{user}/...` prefix so the account's user ID never leaves
+    the client layer.
+    """
+    entry_id, _ = create_google_data_point_response(data_type, body)
+    return entry_id
 
 
 def delete_google_data_point(data_type: str, entry_id: str) -> None:

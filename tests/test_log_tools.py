@@ -24,7 +24,7 @@ from google_health_mcp.errors import (
     RejectedEntry,
     WriteNotGranted,
 )
-from google_health_mcp.tools import log_tools, sync_tools
+from google_health_mcp.tools import food_tools, log_tools, sync_tools
 
 _READ_SCOPES = " ".join(
     f"{config.GOOGLE_SCOPE_PREFIX}{n}.readonly" for n in config.GOOGLE_SCOPE_READERS
@@ -229,23 +229,159 @@ class TestGoogleWriteClient:
             api.create_google_data_point("nutrition-log", {"nutritionLog": {}})
 
 
-class TestLogFoodTool:
-    """Behaviour and payload shape for `health_log_food`."""
+def _fake_catalog_food_point(
+    food_id: str = "7001",
+    name: str = "Fictional Oats",
+    secret_uid: str = "91234567890",
+) -> dict:
+    """Build a fictional Google `food` DataPoint for offline catalog tests."""
+    return {
+        "name": f"users/{secret_uid}/dataTypes/food/dataPoints/{food_id}",
+        "food": {
+            "displayName": name,
+            "brand": "Example Mills",
+            "languageCode": "en_GB",
+            "accessLevel": "FOOD_ACCESS_LEVEL_PUBLIC",
+            "energyAvg": {"kcal": 370},
+            "totalCarbohydrate": {"grams": 60.00000047683716},
+            "totalFat": {"grams": 7.200000286102295},
+            "nutrients": [
+                {"nutrient": "PROTEIN", "quantity": {"grams": 13.5}},
+                {"nutrient": "DIETARY_FIBER", "quantity": {"grams": 10.1}},
+            ],
+            "defaultServing": {
+                "amount": 100,
+                "foodMeasurementUnit": (
+                    f"users/{secret_uid}/dataTypes/food-measurement-unit/dataPoints/147"
+                ),
+                "foodMeasurementUnitDisplayName": "gram",
+                "multiplier": 0.01,
+            },
+            "servings": [
+                {
+                    "amount": 1,
+                    "foodMeasurementUnit": (
+                        f"users/{secret_uid}/dataTypes/food-measurement-unit/dataPoints/147"
+                    ),
+                    "foodMeasurementUnitDisplayName": "gram",
+                    "multiplier": 0.01,
+                },
+                {
+                    "amount": 1,
+                    "foodMeasurementUnit": (
+                        f"users/{secret_uid}/dataTypes/food-measurement-unit/dataPoints/304"
+                    ),
+                    "foodMeasurementUnitDisplayName": "serving",
+                    "multiplier": 1,
+                },
+            ],
+        },
+    }
 
-    async def test_builds_nutrition_log_body_and_strips_user_id(self, monkeypatch):
-        _write_creds()
-        monkeypatch.setattr(config, "WRITE_ENABLED", True)
-        captured = {}
+
+class TestSearchFoodsTool:
+    """Behaviour and leak safety for `health_search_foods`."""
+
+    async def test_searches_catalog_escapes_filter_and_strips_user_id(self, monkeypatch):
+        _write_creds(scope=_READ_SCOPES)
         secret_uid = "91234567890"
+        captured = {}
 
         def fake_urlopen(req, timeout=30):
             captured["url"] = req.full_url
-            captured["body"] = json.loads(req.data.decode())
+            return _fake_http_response(
+                {"dataPoints": [_fake_catalog_food_point("7001", 'Oats "Gold"', secret_uid)]}
+            )
+
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+        raw = await food_tools.health_search_foods(query='Oats "Gold"')
+        reply = json.loads(raw)
+
+        assert "/users/me/dataTypes/food/dataPoints?" in captured["url"]
+        assert "food.display_name+%3D+%22Oats+%5C%22Gold%5C%22%22" in captured["url"]
+        assert reply["count"] == 1
+        item = reply["foods"][0]
+        assert item["food_id"] == "7001"
+        assert item["name"] == 'Oats "Gold"'
+        assert item["brand"] == "Example Mills"
+        assert item["energy_kcal"] == 370
+        assert item["protein_g"] == 13.5
+        assert item["carbs_g"] == 60
+        assert item["fat_g"] == 7.2
+        assert item["default_serving"] == {
+            "unit_id": "147",
+            "unit": "gram",
+            "amount": 100,
+            "multiplier": 0.01,
+        }
+        assert [s["unit_id"] for s in item["servings"]] == ["147", "304"]
+        assert secret_uid not in raw
+        assert "users/" not in raw
+
+    async def test_empty_search_returns_helpful_message(self, monkeypatch):
+        _write_creds(scope=_READ_SCOPES)
+        monkeypatch.setattr(
+            urllib.request, "urlopen", lambda req, timeout=30: _fake_http_response({})
+        )
+
+        reply = json.loads(await food_tools.health_search_foods(query="nonexistent"))
+        assert reply["count"] == 0
+        assert reply["foods"] == []
+        assert "No catalog foods" in reply["message"]
+
+    @pytest.mark.parametrize("bad_query", ["", "   ", "oats\nDROP", "oats\x00"])
+    async def test_invalid_query_refused_before_any_request(self, bad_query):
+        _write_creds(scope=_READ_SCOPES)
+        with pytest.raises(ToolError) as exc_info:
+            await food_tools.health_search_foods(query=bad_query)
+        assert isinstance(exc_info.value.__cause__, InvalidEntryError)
+
+    async def test_offline_mode_answers_cleanly(self, monkeypatch):
+        monkeypatch.setattr(config, "OFFLINE_MODE", True)
+        reply = json.loads(await food_tools.health_search_foods(query="oats"))
+        assert reply["offline_mode"] is True
+        assert "Offline mode" in reply["error"]
+
+
+class TestLogFoodTool:
+    """Behaviour, catalog verification, and payload shape for `health_log_food`."""
+
+    async def test_verifies_catalog_item_logs_identified_food_and_strips_user_id(self, monkeypatch):
+        _write_creds()
+        monkeypatch.setattr(config, "WRITE_ENABLED", True)
+        calls = []
+        secret_uid = "91234567890"
+
+        def fake_urlopen(req, timeout=30):
+            calls.append((req.full_url, json.loads(req.data.decode()) if req.data else None))
+            if "/dataTypes/food/dataPoints/7001" in req.full_url:
+                return _fake_http_response(
+                    _fake_catalog_food_point("7001", "Fictional Oats", secret_uid)
+                )
             return _fake_http_response(
                 {
                     "done": True,
                     "response": {
-                        "name": f"users/{secret_uid}/dataTypes/nutrition-log/dataPoints/food-101"
+                        "name": f"users/{secret_uid}/dataTypes/nutrition-log/dataPoints/food-101",
+                        "nutritionLog": {
+                            "food": f"users/{secret_uid}/dataTypes/food/dataPoints/7001",
+                            "foodDisplayName": "Fictional Oats",
+                            "energy": {"kcal": 296},
+                            "totalCarbohydrate": {"grams": 48},
+                            "totalFat": {"grams": 5.76},
+                            "nutrients": [
+                                {"nutrient": "PROTEIN", "quantity": {"grams": 10.8}},
+                            ],
+                            "serving": {
+                                "amount": 80,
+                                "foodMeasurementUnit": (
+                                    f"users/{secret_uid}/dataTypes/food-measurement-unit/"
+                                    "dataPoints/147"
+                                ),
+                                "foodMeasurementUnitDisplayName": "gram",
+                            },
+                        },
                     },
                 }
             )
@@ -253,25 +389,29 @@ class TestLogFoodTool:
         monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
 
         raw = await log_tools.health_log_food(
-            name="Oatmeal",
-            kcal=320,
-            protein_g=12.5,
-            carbs_g=54,
-            fat_g=6,
+            food_id="7001",
+            amount=80,
+            unit_id="147",
             meal_type="BREAKFAST",
             time="2026-03-10 08:15",
         )
         reply = json.loads(raw)
 
-        assert captured["url"].endswith("/users/me/dataTypes/nutrition-log/dataPoints")
-        assert captured["body"]["dataSource"] == {"recordingMethod": "MANUAL"}
-        nl = captured["body"]["nutritionLog"]
-        assert nl["foodDisplayName"] == "Oatmeal"
-        assert nl["energy"] == {"kcal": 320}
+        assert len(calls) == 2
+        assert calls[0][0].endswith("/users/me/dataTypes/food/dataPoints/7001")
+        assert calls[0][1] is None
+        assert calls[1][0].endswith("/users/me/dataTypes/nutrition-log/dataPoints")
+        assert calls[1][1]["dataSource"] == {"recordingMethod": "MANUAL"}
+        nl = calls[1][1]["nutritionLog"]
+        assert nl["food"] == "users/me/dataTypes/food/dataPoints/7001"
+        assert nl["serving"] == {
+            "amount": 80,
+            "foodMeasurementUnit": "users/me/dataTypes/food-measurement-unit/dataPoints/147",
+        }
         assert nl["mealType"] == "BREAKFAST"
-        assert nl["totalCarbohydrate"] == {"grams": 54}
-        assert nl["totalFat"] == {"grams": 6}
-        assert nl["nutrients"] == [{"nutrient": "PROTEIN", "quantity": {"grams": 12.5}}]
+        assert "foodDisplayName" not in nl
+        assert "energy" not in nl
+        assert "nutrients" not in nl
         assert nl["interval"]["startTime"].endswith("Z")
         assert nl["interval"]["endTime"].endswith("Z")
         assert nl["interval"]["startUtcOffset"].endswith("s")
@@ -280,10 +420,18 @@ class TestLogFoodTool:
         assert reply["data_type"] == "nutrition-log"
         assert reply["entry_id"] == "food-101"
         assert reply["date"] == "2026-03-10"
+        assert reply["food_id"] == "7001"
+        assert reply["food_name"] == "Fictional Oats"
+        assert reply["serving"] == {"amount": 80, "unit_id": "147", "unit": "gram"}
+        assert reply["energy_kcal"] == 296
+        assert reply["protein_g"] == 10.8
+        assert reply["carbs_g"] == 48
+        assert reply["fat_g"] == 5.76
         assert "live=True" in reply["note"]
         assert secret_uid not in raw
+        assert "users/" not in raw
 
-    async def test_defaults_time_to_now_and_omits_optional_macros(self, monkeypatch):
+    async def test_defaults_time_to_now_and_omits_optional_meal_type(self, monkeypatch):
         _write_creds()
         monkeypatch.setattr(config, "WRITE_ENABLED", True)
         fixed_now = datetime(2026, 3, 15, 13, 30, tzinfo=timezone(timedelta(hours=1)))
@@ -291,6 +439,8 @@ class TestLogFoodTool:
         captured = {}
 
         def fake_urlopen(req, timeout=30):
+            if "/dataTypes/food/dataPoints/7001" in req.full_url:
+                return _fake_http_response(_fake_catalog_food_point("7001", "Fictional Apple"))
             captured["body"] = json.loads(req.data.decode())
             return _fake_http_response(
                 {
@@ -301,7 +451,7 @@ class TestLogFoodTool:
 
         monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
 
-        raw = await log_tools.health_log_food(name="Apple", kcal=95)
+        raw = await log_tools.health_log_food(food_id="7001", amount=1, unit_id="304")
         reply = json.loads(raw)
         nl = captured["body"]["nutritionLog"]
 
@@ -309,22 +459,80 @@ class TestLogFoodTool:
         assert nl["interval"]["startUtcOffset"] == "3600s"
         assert nl["interval"]["endTime"] == "2026-03-15T12:30:01Z"
         assert "mealType" not in nl
-        assert "totalCarbohydrate" not in nl
-        assert "totalFat" not in nl
-        assert "nutrients" not in nl
         assert reply["date"] == "2026-03-15"
+        assert reply["food_name"] == "Fictional Apple"
+        assert reply["serving"] == {"amount": 1, "unit_id": "304", "unit": "serving"}
+
+    async def test_refuses_unknown_catalog_food_before_write(self, monkeypatch):
+        _write_creds()
+        monkeypatch.setattr(config, "WRITE_ENABLED", True)
+        calls = []
+
+        def fake_urlopen(req, timeout=30):
+            calls.append(req.full_url)
+            raise _fake_http_error(404, {"error": {"status": "NOT_FOUND", "message": "secret"}})
+
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+        with pytest.raises(ToolError, match="health_search_foods") as exc_info:
+            await log_tools.health_log_food(food_id="999999", amount=100, unit_id="147")
+        assert isinstance(exc_info.value.__cause__, InvalidEntryError)
+        assert len(calls) == 1
+        assert "/dataTypes/food/dataPoints/999999" in calls[0]
+
+    async def test_refuses_unsupported_unit_id_for_catalog_food_before_write(self, monkeypatch):
+        _write_creds()
+        monkeypatch.setattr(config, "WRITE_ENABLED", True)
+        calls = []
+
+        def fake_urlopen(req, timeout=30):
+            calls.append(req.full_url)
+            return _fake_http_response(_fake_catalog_food_point("7001", "Fictional Oats"))
+
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+        with pytest.raises(ToolError, match="147 \\(gram\\)") as exc_info:
+            await log_tools.health_log_food(food_id="7001", amount=100, unit_id="999")
+        assert isinstance(exc_info.value.__cause__, InvalidEntryError)
+        assert len(calls) == 1
 
     @pytest.mark.parametrize(
         "kwargs,exc",
         [
-            ({"name": "   ", "kcal": 100}, InvalidEntryError),
-            ({"name": "Apple", "kcal": -1}, InvalidEntryError),
-            ({"name": "Apple", "kcal": True}, InvalidEntryError),
-            ({"name": "Apple", "kcal": float("nan")}, InvalidEntryError),
-            ({"name": "Apple", "kcal": 100, "protein_g": -2}, InvalidEntryError),
-            ({"name": "Apple", "kcal": 100, "meal_type": "BRUNCH"}, InvalidEntryError),
-            ({"name": "Apple", "kcal": 100, "time": "2026-02-30 12:00"}, InvalidDateError),
-            ({"name": "Apple", "kcal": 100, "time": "2026-03-10 12:00\n"}, InvalidDateError),
+            ({"food_id": "", "amount": 100, "unit_id": "147"}, InvalidEntryError),
+            (
+                {
+                    "food_id": "users/me/dataTypes/food/dataPoints/7001",
+                    "amount": 100,
+                    "unit_id": "147",
+                },
+                InvalidEntryError,
+            ),
+            ({"food_id": "7001", "amount": 0, "unit_id": "147"}, InvalidEntryError),
+            ({"food_id": "7001", "amount": -5, "unit_id": "147"}, InvalidEntryError),
+            ({"food_id": "7001", "amount": True, "unit_id": "147"}, InvalidEntryError),
+            ({"food_id": "7001", "amount": float("nan"), "unit_id": "147"}, InvalidEntryError),
+            ({"food_id": "7001", "amount": 100, "unit_id": ""}, InvalidEntryError),
+            (
+                {
+                    "food_id": "7001",
+                    "amount": 100,
+                    "unit_id": "users/me/dataTypes/food-measurement-unit/dataPoints/147",
+                },
+                InvalidEntryError,
+            ),
+            (
+                {"food_id": "7001", "amount": 100, "unit_id": "147", "meal_type": "BRUNCH"},
+                InvalidEntryError,
+            ),
+            (
+                {"food_id": "7001", "amount": 100, "unit_id": "147", "time": "2026-02-30 12:00"},
+                InvalidDateError,
+            ),
+            (
+                {"food_id": "7001", "amount": 100, "unit_id": "147", "time": "2026-03-10 12:00\n"},
+                InvalidDateError,
+            ),
         ],
     )
     async def test_invalid_arguments_refused_before_any_request(self, monkeypatch, kwargs, exc):
@@ -520,14 +728,14 @@ class TestWritePermissionsAndOffline:
         _write_creds()
         monkeypatch.setattr(config, "WRITE_ENABLED", False)
         with pytest.raises(ToolError, match="GOOGLE_HEALTH_MCP_WRITE=1") as exc_info:
-            await log_tools.health_log_food(name="Apple", kcal=95)
+            await log_tools.health_log_food(food_id="7001", amount=100, unit_id="147")
         assert isinstance(exc_info.value.__cause__, WriteNotGranted)
 
     async def test_refuses_when_nutrition_write_scope_is_missing(self, monkeypatch):
         _write_creds(scope=_READ_SCOPES)
         monkeypatch.setattr(config, "WRITE_ENABLED", True)
         with pytest.raises(ToolError, match="nutrition.writeonly") as exc_info:
-            await log_tools.health_log_food(name="Apple", kcal=95)
+            await log_tools.health_log_food(food_id="7001", amount=100, unit_id="147")
         assert isinstance(exc_info.value.__cause__, WriteNotGranted)
 
     async def test_refuses_when_activity_write_scope_is_missing(self, monkeypatch):
@@ -545,6 +753,8 @@ class TestWritePermissionsAndOffline:
         monkeypatch.setattr(config, "WRITE_ENABLED", True)
 
         def fake_urlopen(req, timeout=30):
+            if "/dataTypes/food/dataPoints/7001" in req.full_url:
+                return _fake_http_response(_fake_catalog_food_point("7001", "Fictional Apple"))
             return _fake_http_response(
                 {
                     "done": True,
@@ -554,14 +764,18 @@ class TestWritePermissionsAndOffline:
 
         monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
 
-        reply = json.loads(await log_tools.health_log_food(name="Apple", kcal=95))
+        reply = json.loads(
+            await log_tools.health_log_food(food_id="7001", amount=100, unit_id="147")
+        )
         assert reply["entry_id"] == "ok-1"
 
     async def test_offline_mode_answers_cleanly_without_touching_tokens(self, monkeypatch):
         monkeypatch.setattr(config, "OFFLINE_MODE", True)
         monkeypatch.setattr(config, "WRITE_ENABLED", True)
 
-        reply = json.loads(await log_tools.health_log_food(name="Apple", kcal=95))
+        reply = json.loads(
+            await log_tools.health_log_food(food_id="7001", amount=100, unit_id="147")
+        )
         assert reply["offline_mode"] is True
         assert "Offline mode" in reply["error"]
 
@@ -645,16 +859,26 @@ from google_health_mcp.mcp_instance import mcp
 
 async def main():
     tools = {t.name: t for t in await mcp.list_tools()}
-    names = ["health_log_food", "health_log_workout", "health_delete_logged_entry"]
+    names = [
+        "health_search_foods",
+        "health_log_food",
+        "health_log_workout",
+        "health_delete_logged_entry",
+    ]
     out = {}
     for name in names:
         t = tools[name]
         out[name] = {
             "output_schema": t.output_schema,
             "properties": t.input_schema.get("properties", {}),
+            "required": t.input_schema.get("required", []),
         }
     for key, tool_name, args in (
-        ("bad_meal_error", "health_log_food", {"name": "Apple", "kcal": 95, "meal_type": "BRUNCH"}),
+        (
+            "bad_meal_error",
+            "health_log_food",
+            {"food_id": "7001", "amount": 100, "unit_id": "147", "meal_type": "BRUNCH"},
+        ),
         ("bad_del_error", "health_delete_logged_entry", {"data_type": "sleep", "entry_id": "x1"}),
     ):
         try:
@@ -678,8 +902,17 @@ asyncio.run(main())
         assert result.returncode == 0, result.stderr
         data = json.loads(result.stdout)
 
-        for name in ("health_log_food", "health_log_workout", "health_delete_logged_entry"):
+        for name in (
+            "health_search_foods",
+            "health_log_food",
+            "health_log_workout",
+            "health_delete_logged_entry",
+        ):
             assert data[name]["output_schema"] is None
+
+        food_props = set(data["health_log_food"]["properties"])
+        assert food_props == {"food_id", "amount", "unit_id", "meal_type", "time"}
+        assert set(data["health_log_food"]["required"]) == {"food_id", "amount", "unit_id"}
 
         meal_prop = data["health_log_food"]["properties"]["meal_type"]
         meal_enums = set(meal_prop.get("enum", []))

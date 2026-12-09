@@ -118,27 +118,30 @@ def _require_write_permission(data_type: str) -> None:
 
 @require_auth
 async def health_log_food(
-    name: str,
-    kcal: float,
-    protein_g: float | None = None,
-    carbs_g: float | None = None,
-    fat_g: float | None = None,
+    food_id: str,
+    amount: float,
+    unit_id: str,
     meal_type: MealType | None = None,
     time: str | None = None,
 ) -> str:
-    """Log an anonymous food entry to Google Health.
+    """Log a catalog food entry to Google Health.
 
-    Creates a `nutrition-log` data point directly in Google Health. Entries
-    created from anonymous food cannot be edited after creation - delete and
-    re-log with `health_delete_logged_entry` if a value is wrong. Requires
-    `GOOGLE_HEALTH_MCP_WRITE=1` and the `nutrition.writeonly` OAuth scope.
+    Creates an identified `nutrition-log` data point referencing an existing
+    Google Health food catalog item and serving unit. Google computes calories,
+    macros, and micronutrients automatically from the catalog item and the
+    consumed amount. Always call `health_search_foods` first to find a valid
+    `food_id` and `unit_id` (e.g. grams). Anonymous/guessed food entries are
+    not accepted. Requires `GOOGLE_HEALTH_MCP_WRITE=1` and the
+    `nutrition.writeonly` OAuth scope (plus `nutrition.readonly` to verify the
+    catalog item).
 
     Args:
-        name: Display name of the food (e.g. "Oatmeal with berries").
-        kcal: Total energy in kilocalories (must be >= 0).
-        protein_g: Optional protein in grams (must be >= 0).
-        carbs_g: Optional total carbohydrates in grams (must be >= 0).
-        fat_g: Optional total fat in grams (must be >= 0).
+        food_id: Short food catalog ID returned by `health_search_foods`
+            (not a full `users/...` resource name).
+        amount: Quantity consumed in the chosen serving unit (must be > 0,
+            e.g. 200 for 200 grams or 1.5 for 1.5 servings).
+        unit_id: Short serving measurement unit ID from the catalog item's
+            `servings` or `default_serving` (e.g. "147" for grams).
         meal_type: Optional meal category. Options: BEFORE_BREAKFAST,
             BREAKFAST, BEFORE_LUNCH, LUNCH, BEFORE_DINNER, DINNER,
             AFTER_DINNER, SNACK, ANYTIME.
@@ -146,17 +149,22 @@ async def health_log_food(
             UTC offset comes from this machine's local time zone).
 
     Returns data_type, entry_id (short ID, suitable for
-    `health_delete_logged_entry`), date, and a note about cache visibility.
+    `health_delete_logged_entry`), date, food_id, food_name, serving, the
+    computed nutrition values Google returned, and a note about cache
+    visibility.
     """
-    if not isinstance(name, str) or not name.strip():
-        raise InvalidEntryError("name must be a non-empty string.")
-    _check_non_negative(kcal, "kcal")
-    if protein_g is not None:
-        _check_non_negative(protein_g, "protein_g")
-    if carbs_g is not None:
-        _check_non_negative(carbs_g, "carbs_g")
-    if fat_g is not None:
-        _check_non_negative(fat_g, "fat_g")
+    if not isinstance(food_id, str) or not _ENTRY_ID.fullmatch(food_id):
+        raise InvalidEntryError(
+            "food_id must be a short catalog identifier from health_search_foods, "
+            "not a full resource path."
+        )
+    if not config.is_number(amount) or amount <= 0:
+        raise InvalidEntryError("amount must be a positive number.")
+    if not isinstance(unit_id, str) or not _ENTRY_ID.fullmatch(unit_id):
+        raise InvalidEntryError(
+            "unit_id must be a short measurement unit identifier from health_search_foods, "
+            "not a full resource path."
+        )
     if meal_type is not None and meal_type not in _MEAL_TYPES:
         raise InvalidEntryError(f"Invalid meal_type. Use one of: {', '.join(sorted(_MEAL_TYPES))}.")
 
@@ -165,37 +173,82 @@ async def health_log_food(
 
     _require_write_permission("nutrition-log")
 
+    catalog_food = await anyio.to_thread.run_sync(lambda: api.get_google_food(food_id))
+    if catalog_food is None:
+        raise InvalidEntryError(
+            "Food item not found in the Google Health catalog. "
+            "Call health_search_foods first and use a returned food_id."
+        )
+    servings = catalog_food.get("servings") or []
+    serving_by_id = {s["unit_id"]: s for s in servings if isinstance(s, dict) and "unit_id" in s}
+    if serving_by_id and unit_id not in serving_by_id:
+        valid_desc = ", ".join(
+            f"{uid} ({s['unit']})" if s.get("unit") else uid for uid, s in serving_by_id.items()
+        )
+        raise InvalidEntryError(
+            "unit_id is not supported for this catalog food. "
+            f"Valid unit_ids from health_search_foods: {valid_desc}."
+        )
+
     nutrition_log: dict = {
         "interval": _session_interval(start_dt, end_dt),
-        "foodDisplayName": name.strip(),
-        "energy": {"kcal": kcal},
+        "food": f"users/me/dataTypes/food/dataPoints/{food_id}",
+        "serving": {
+            "amount": amount,
+            "foodMeasurementUnit": (
+                f"users/me/dataTypes/food-measurement-unit/dataPoints/{unit_id}"
+            ),
+        },
     }
     if meal_type is not None:
         nutrition_log["mealType"] = meal_type
-    if carbs_g is not None:
-        nutrition_log["totalCarbohydrate"] = {"grams": carbs_g}
-    if fat_g is not None:
-        nutrition_log["totalFat"] = {"grams": fat_g}
-    if protein_g is not None:
-        nutrition_log["nutrients"] = [
-            {"nutrient": "PROTEIN", "quantity": {"grams": protein_g}},
-        ]
 
     payload = {
         "dataSource": {"recordingMethod": "MANUAL"},
         "nutritionLog": nutrition_log,
     }
-    entry_id = await anyio.to_thread.run_sync(
-        lambda: api.create_google_data_point("nutrition-log", payload)
+    entry_id, response = await anyio.to_thread.run_sync(
+        lambda: api.create_google_data_point_response("nutrition-log", payload)
     )
-    return format_response(
-        {
-            "data_type": "nutrition-log",
-            "entry_id": entry_id,
-            "date": start_dt.date().isoformat(),
-            "note": _CACHE_NOTE,
-        }
+    logged = response.get("nutritionLog")
+    logged_nl = logged if isinstance(logged, dict) else {}
+    logged_serving = logged_nl.get("serving") if isinstance(logged_nl.get("serving"), dict) else {}
+    unit_label = logged_serving.get("foodMeasurementUnitDisplayName") or (
+        serving_by_id.get(unit_id, {}).get("unit")
     )
+
+    result: dict = {
+        "data_type": "nutrition-log",
+        "entry_id": entry_id,
+        "date": start_dt.date().isoformat(),
+        "food_id": food_id,
+        "food_name": logged_nl.get("foodDisplayName") or catalog_food.get("name"),
+        "serving": {
+            "amount": amount,
+            "unit_id": unit_id,
+            **({"unit": unit_label} if isinstance(unit_label, str) and unit_label.strip() else {}),
+        },
+    }
+    energy = logged_nl.get("energy")
+    if isinstance(energy, dict):
+        kcal = api._clean_number(energy.get("kcal"))
+        if kcal is not None:
+            result["energy_kcal"] = kcal
+    protein = api._extract_nutrient_grams(logged_nl.get("nutrients"), "PROTEIN")
+    if protein is not None:
+        result["protein_g"] = protein
+    carbs = logged_nl.get("totalCarbohydrate")
+    if isinstance(carbs, dict):
+        carbs_g = api._clean_number(carbs.get("grams"))
+        if carbs_g is not None:
+            result["carbs_g"] = carbs_g
+    fat = logged_nl.get("totalFat")
+    if isinstance(fat, dict):
+        fat_g = api._clean_number(fat.get("grams"))
+        if fat_g is not None:
+            result["fat_g"] = fat_g
+    result["note"] = _CACHE_NOTE
+    return format_response(result)
 
 
 @require_auth
